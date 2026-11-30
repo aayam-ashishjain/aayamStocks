@@ -53,6 +53,24 @@ export class PortfolioService {
     );
   }
 
+  updateDematAccount(
+    id: string,
+    payload: {
+      nickname: string;
+      brokerName: string;
+      depository: 'CDSL' | 'NSDL';
+      dpId: string;
+      accountId?: string;
+      holderName: string;
+      linkedBank: string;
+      isActive: boolean;
+    }
+  ): Promise<{ updated: string }> {
+    return firstValueFrom(
+      this.http.put<{ updated: string }>(`${this.apiUrl}/api/demat-accounts/${id}`, payload)
+    );
+  }
+
   toggleDematActive(id: string, isActive: boolean): Promise<{ updated: string }> {
     return firstValueFrom(
       this.http.patch<{ updated: string }>(`${this.apiUrl}/api/demat-accounts/${id}`, { isActive })
@@ -87,6 +105,30 @@ export class PortfolioService {
     );
   }
 
+  updatePurchase(
+    id: string,
+    payload: {
+      dematAccountId: string;
+      isin: string;
+      symbol: string;
+      companyName: string;
+      tradeDate: string;
+      quantity: number;
+      rate: number;
+      charges: number;
+      tradeType: string;
+      orderRef?: string;
+      notes?: string;
+    }
+  ): Promise<{ updated: string; recalculatedSales: number }> {
+    return firstValueFrom(
+      this.http.put<{ updated: string; recalculatedSales: number }>(
+        `${this.apiUrl}/api/purchases/${id}`,
+        payload
+      )
+    );
+  }
+
   deletePurchase(id: string): Promise<{ deleted: string }> {
     return firstValueFrom(
       this.http.delete<{ deleted: string }>(`${this.apiUrl}/api/purchases/${id}`)
@@ -106,6 +148,7 @@ export class PortfolioService {
     quantity: number;
     sellRate: number;
     charges: number;
+    excludeSaleId?: string | null;
   }): Promise<FifoPreviewPlan> {
     return firstValueFrom(
       this.http.post<FifoPreviewPlan>(`${this.apiUrl}/api/sales/preview`, payload)
@@ -124,6 +167,27 @@ export class PortfolioService {
   }): Promise<{ saleId: string; totalRealizedPnl: number }> {
     return firstValueFrom(
       this.http.post<{ saleId: string; totalRealizedPnl: number }>(`${this.apiUrl}/api/sales`, payload)
+    );
+  }
+
+  updateSale(
+    id: string,
+    payload: {
+      dematAccountId: string;
+      isin: string;
+      sellDate: string;
+      quantity: number;
+      sellRate: number;
+      charges: number;
+      orderRef?: string;
+      notes?: string;
+    }
+  ): Promise<{ saleId: string; totalRealizedPnl: number }> {
+    return firstValueFrom(
+      this.http.put<{ saleId: string; totalRealizedPnl: number }>(
+        `${this.apiUrl}/api/sales/${id}`,
+        payload
+      )
     );
   }
 
@@ -149,6 +213,27 @@ export class PortfolioService {
     );
   }
 
+  updateDividend(
+    id: string,
+    payload: {
+      dematAccountId: string | null;
+      creditDate: string;
+      isin: string;
+      symbol: string;
+      companyName: string;
+      quantity: number;
+      dividendPerShare: number;
+      grossAmount: number;
+      tdsAmount: number;
+      netAmount: number;
+      remarks?: string;
+    }
+  ): Promise<{ updated: string }> {
+    return firstValueFrom(
+      this.http.put<{ updated: string }>(`${this.apiUrl}/api/dividends/${id}`, payload)
+    );
+  }
+
   deleteDividend(id: string): Promise<{ deleted: string }> {
     return firstValueFrom(
       this.http.delete<{ deleted: string }>(`${this.apiUrl}/api/dividends/${id}`)
@@ -170,6 +255,27 @@ export class PortfolioService {
         `${this.apiUrl}/api/bank-transactions/import`,
         { rows, ...meta }
       )
+    );
+  }
+
+  updateBankTransaction(
+    id: string,
+    payload: {
+      dematAccountId: string | null;
+      txnDate: string;
+      valueDate?: string | null;
+      bankName: string;
+      accountLast4: string;
+      narration: string;
+      referenceNo: string;
+      debit: number;
+      credit: number;
+      closingBalance: number | null;
+      category: string;
+    }
+  ): Promise<{ updated: string }> {
+    return firstValueFrom(
+      this.http.put<{ updated: string }>(`${this.apiUrl}/api/bank-transactions/${id}`, payload)
     );
   }
 

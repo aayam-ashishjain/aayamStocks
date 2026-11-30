@@ -9,7 +9,7 @@ const { OAuth2Client } = require('google-auth-library');
 const { pool, initDb } = require('./db/postgres');
 const { signUserToken, requireAuth } = require('./middleware/auth');
 const { getStocksData, syncFromGoogleSheet } = require('./services/sheetsSync');
-const { previewFifoSale, executeFifoSale, reverseFifoSale } = require('./services/fifoEngine');
+const { previewFifoSale, executeFifoSale, updateFifoSale, updatePurchaseWithFifoSync, reverseFifoSale } = require('./services/fifoEngine');
 const {
   createFingerprint,
   parseIndianNumber,
@@ -333,6 +333,43 @@ app.patch('/api/demat-accounts/:id', requireAuth, async (req, res) => {
   }
 });
 
+app.put('/api/demat-accounts/:id', requireAuth, async (req, res) => {
+  const { id } = req.params;
+  const nickname = String(req.body?.nickname || '').trim();
+  const brokerName = String(req.body?.brokerName || '').trim();
+  const depository = String(req.body?.depository || 'CDSL').trim().toUpperCase() === 'NSDL' ? 'NSDL' : 'CDSL';
+  const dpId = String(req.body?.dpId || '').trim() || null;
+  const accountIdRaw = String(req.body?.accountId || '').trim();
+  const holderName = String(req.body?.holderName || '').trim() || null;
+  const linkedBank = String(req.body?.linkedBank || '').trim() || null;
+  const isActive = typeof req.body?.isActive === 'boolean' ? req.body.isActive : true;
+
+  if (!nickname || !brokerName) {
+    return res.status(400).json({ error: 'Account Nickname and Broker Name are required.' });
+  }
+
+  try {
+    const { rowCount } = await pool.query(
+      `UPDATE demat_accounts
+       SET nickname = $1,
+           broker_name = $2,
+           depository = $3,
+           dp_id = $4,
+           account_id = CASE WHEN $5 <> '' THEN $5 ELSE account_id END,
+           holder_name = $6,
+           linked_bank = $7,
+           is_active = $8
+       WHERE id = $9 AND user_id = $10`,
+      [nickname, brokerName, depository, dpId, accountIdRaw, holderName, linkedBank, isActive, id, req.user.sub]
+    );
+    if (!rowCount) return res.status(404).json({ error: 'Demat account not found.' });
+    res.json({ updated: id });
+  } catch (err) {
+    console.error('PUT demat error:', err);
+    res.status(500).json({ error: 'Could not update Demat account.' });
+  }
+});
+
 app.delete('/api/demat-accounts/:id', requireAuth, async (req, res) => {
   try {
     const { rowCount } = await pool.query(
@@ -456,6 +493,57 @@ app.post('/api/purchases', requireAuth, async (req, res) => {
   }
 });
 
+app.put('/api/purchases/:id', requireAuth, async (req, res) => {
+  const dematAccountId = String(req.body?.dematAccountId || '').trim();
+  const isin = String(req.body?.isin || '').trim().toUpperCase();
+  let symbol = String(req.body?.symbol || '').trim().toUpperCase();
+  let companyName = String(req.body?.companyName || '').trim();
+  const tradeDate = parseFlexibleDate(req.body?.tradeDate);
+  const quantity = Number(req.body?.quantity);
+  const rate = Number(req.body?.rate);
+  const charges = Math.max(0, Number(req.body?.charges || 0));
+  const tradeType = String(req.body?.tradeType || 'DELIVERY').trim().toUpperCase();
+  const orderRef = String(req.body?.orderRef || '').trim() || null;
+  const notes = String(req.body?.notes || '').trim() || null;
+
+  if (!tradeDate) return res.status(400).json({ error: 'Enter a valid purchase date.' });
+  if (!Number.isFinite(quantity) || quantity <= 0) return res.status(400).json({ error: 'Quantity must be greater than 0.' });
+  if (!Number.isFinite(rate) || rate <= 0) return res.status(400).json({ error: 'Rate must be greater than 0.' });
+
+  try {
+    if (isin && (!symbol || !companyName)) {
+      const stockRes = await pool.query(
+        'SELECT nse_symbol, bse_symbol, company_name FROM stocks_snapshot WHERE isin = $1',
+        [isin]
+      );
+      if (stockRes.rows[0]) {
+        symbol = symbol || stockRes.rows[0].nse_symbol || stockRes.rows[0].bse_symbol || isin;
+        companyName = companyName || stockRes.rows[0].company_name;
+      }
+    }
+
+    const result = await updatePurchaseWithFifoSync({
+      userId: req.user.sub,
+      purchaseId: req.params.id,
+      dematAccountId,
+      isin,
+      symbol,
+      companyName,
+      tradeDate,
+      quantity,
+      rate,
+      charges,
+      tradeType,
+      orderRef,
+      notes
+    });
+    res.json(result);
+  } catch (err) {
+    console.error('PUT purchase error:', err);
+    res.status(err.statusCode || 500).json({ error: err.message || 'Could not update purchase lot.' });
+  }
+});
+
 app.delete('/api/purchases/:id', requireAuth, async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -557,6 +645,7 @@ app.post('/api/sales/preview', requireAuth, async (req, res) => {
   const quantity = Number(req.body?.quantity);
   const sellRate = Number(req.body?.sellRate);
   const charges = Math.max(0, Number(req.body?.charges || 0));
+  const excludeSaleId = String(req.body?.excludeSaleId || '').trim() || null;
 
   if (!dematAccountId || !isin || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(sellRate) || sellRate <= 0) {
     return res.status(400).json({ error: 'Provide Demat account, stock, positive quantity, and positive sell rate.' });
@@ -570,7 +659,8 @@ app.post('/api/sales/preview', requireAuth, async (req, res) => {
       sellDate,
       quantity,
       sellRate,
-      charges
+      charges,
+      excludeSaleId
     });
     res.json(plan);
   } catch (err) {
@@ -607,6 +697,40 @@ app.post('/api/sales', requireAuth, async (req, res) => {
     res.status(201).json(result);
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message || 'Could not book FIFO sale.' });
+  }
+});
+
+app.put('/api/sales/:id', requireAuth, async (req, res) => {
+  const dematAccountId = String(req.body?.dematAccountId || '').trim();
+  const isin = String(req.body?.isin || '').trim().toUpperCase();
+  const sellDate = parseFlexibleDate(req.body?.sellDate);
+  const quantity = Number(req.body?.quantity);
+  const sellRate = Number(req.body?.sellRate);
+  const charges = Math.max(0, Number(req.body?.charges || 0));
+  const orderRef = String(req.body?.orderRef || '').trim() || null;
+  const notes = String(req.body?.notes || '').trim() || null;
+
+  if (!sellDate || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(sellRate) || sellRate <= 0) {
+    return res.status(400).json({ error: 'Provide valid sell date, positive quantity, and positive sell rate.' });
+  }
+
+  try {
+    const result = await updateFifoSale({
+      userId: req.user.sub,
+      saleId: req.params.id,
+      dematAccountId,
+      isin,
+      sellDate,
+      quantity,
+      sellRate,
+      charges,
+      orderRef,
+      notes
+    });
+    res.json(result);
+  } catch (err) {
+    console.error('PUT sale error:', err);
+    res.status(err.statusCode || 500).json({ error: err.message || 'Could not update FIFO sale.' });
   }
 });
 
@@ -1026,6 +1150,77 @@ app.post('/api/dividends/import', requireAuth, async (req, res) => {
   }
 });
 
+app.put('/api/dividends/:id', requireAuth, async (req, res) => {
+  const dematAccountId = String(req.body?.dematAccountId || '').trim() || null;
+  const creditDate = parseFlexibleDate(req.body?.creditDate);
+  const isin = String(req.body?.isin || '').trim().toUpperCase() || null;
+  const symbol = String(req.body?.symbol || isin || '').trim().toUpperCase();
+  const companyName = String(req.body?.companyName || symbol || '').trim();
+  const quantity = Math.max(0, parseIndianNumber(req.body?.quantity) ?? 0);
+  const dividendPerShare = Math.max(0, parseIndianNumber(req.body?.dividendPerShare) ?? 0);
+  let grossAmount = parseIndianNumber(req.body?.grossAmount);
+  const tdsAmount = Math.max(0, parseIndianNumber(req.body?.tdsAmount) ?? 0);
+  let netAmount = parseIndianNumber(req.body?.netAmount);
+  const remarks = String(req.body?.remarks || '').trim() || null;
+
+  if (grossAmount === null && netAmount !== null) grossAmount = round2(netAmount + tdsAmount);
+  if (netAmount === null && grossAmount !== null) netAmount = round2(grossAmount - tdsAmount);
+
+  if (!creditDate || (!symbol && !companyName) || grossAmount === null || netAmount === null) {
+    return res.status(400).json({ error: 'Provide credit date, stock symbol/company, and dividend amount.' });
+  }
+
+  try {
+    let validDemat = null;
+    if (dematAccountId) {
+      const check = await pool.query('SELECT id FROM demat_accounts WHERE id = $1 AND user_id = $2', [dematAccountId, req.user.sub]);
+      if (!check.rows[0]) return res.status(403).json({ error: 'Invalid Demat account.' });
+      validDemat = dematAccountId;
+    }
+
+    const fy = getIndianFinancialYear(creditDate);
+    const fingerprint = createFingerprint([
+      req.user.sub,
+      creditDate,
+      isin || symbol || companyName,
+      quantity,
+      grossAmount,
+      tdsAmount,
+      netAmount,
+      validDemat || '',
+      req.params.id
+    ]);
+
+    const { rowCount } = await pool.query(
+      `UPDATE dividends
+       SET demat_account_id = $1,
+           credit_date = $2,
+           isin = $3,
+           symbol = $4,
+           company_name = $5,
+           quantity = $6,
+           dividend_per_share = $7,
+           gross_amount = $8,
+           tds_amount = $9,
+           net_amount = $10,
+           financial_year = $11,
+           remarks = $12,
+           row_fingerprint = $13
+       WHERE id = $14 AND user_id = $15`,
+      [
+        validDemat, creditDate, isin, symbol || companyName.slice(0, 20).toUpperCase(), companyName || symbol,
+        quantity, dividendPerShare, grossAmount, tdsAmount, netAmount,
+        fy, remarks, fingerprint, req.params.id, req.user.sub
+      ]
+    );
+    if (!rowCount) return res.status(404).json({ error: 'Dividend record not found.' });
+    res.json({ updated: req.params.id });
+  } catch (err) {
+    console.error('PUT dividend error:', err);
+    res.status(500).json({ error: 'Could not update dividend record.' });
+  }
+});
+
 app.delete('/api/dividends/:id', requireAuth, async (req, res) => {
   try {
     const { rowCount } = await pool.query(
@@ -1167,6 +1362,73 @@ app.post('/api/bank-transactions/import', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('POST bank import error:', err);
     res.status(500).json({ error: 'Bank statement CSV import failed.' });
+  }
+});
+
+app.put('/api/bank-transactions/:id', requireAuth, async (req, res) => {
+  const dematAccountId = String(req.body?.dematAccountId || '').trim() || null;
+  const txnDate = parseFlexibleDate(req.body?.txnDate);
+  const valueDate = parseFlexibleDate(req.body?.valueDate);
+  const bankName = String(req.body?.bankName || '').trim() || null;
+  const accountLast4 = String(req.body?.accountLast4 || '').trim().slice(-4) || null;
+  const narration = String(req.body?.narration || '').trim();
+  const referenceNo = String(req.body?.referenceNo || '').trim() || null;
+  const debit = Math.max(0, parseIndianNumber(req.body?.debit) ?? 0);
+  const credit = Math.max(0, parseIndianNumber(req.body?.credit) ?? 0);
+  const closingBalance = parseIndianNumber(req.body?.closingBalance);
+  const category = autoCategorizeBankRow(narration, debit, credit, req.body?.category);
+
+  if (!txnDate || !narration || (debit === 0 && credit === 0)) {
+    return res.status(400).json({ error: 'Provide transaction date, narration, and a debit or credit amount.' });
+  }
+
+  try {
+    let validDemat = null;
+    if (dematAccountId) {
+      const check = await pool.query('SELECT id FROM demat_accounts WHERE id = $1 AND user_id = $2', [dematAccountId, req.user.sub]);
+      if (!check.rows[0]) return res.status(403).json({ error: 'Invalid Demat account.' });
+      validDemat = dematAccountId;
+    }
+
+    const fy = getIndianFinancialYear(txnDate);
+    const fingerprint = createFingerprint([
+      req.user.sub,
+      txnDate,
+      narration,
+      referenceNo || '',
+      debit,
+      credit,
+      closingBalance ?? '',
+      req.params.id
+    ]);
+
+    const { rowCount } = await pool.query(
+      `UPDATE bank_transactions
+       SET demat_account_id = $1,
+           txn_date = $2,
+           value_date = $3,
+           bank_name = $4,
+           account_last4 = $5,
+           narration = $6,
+           reference_no = $7,
+           debit = $8,
+           credit = $9,
+           closing_balance = $10,
+           category = $11,
+           financial_year = $12,
+           row_fingerprint = $13
+       WHERE id = $14 AND user_id = $15`,
+      [
+        validDemat, txnDate, valueDate, bankName, accountLast4,
+        narration.slice(0, 400), referenceNo, debit, credit, closingBalance,
+        category, fy, fingerprint, req.params.id, req.user.sub
+      ]
+    );
+    if (!rowCount) return res.status(404).json({ error: 'Bank transaction not found.' });
+    res.json({ updated: req.params.id });
+  } catch (err) {
+    console.error('PUT bank txn error:', err);
+    res.status(500).json({ error: 'Could not update bank transaction.' });
   }
 });
 

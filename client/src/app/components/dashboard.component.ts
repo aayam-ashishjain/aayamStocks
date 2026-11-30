@@ -1,6 +1,6 @@
 import { Component, OnDestroy, OnInit, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { Router } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { AuthService } from '../services/auth.service';
 import { PortfolioService } from '../services/portfolio.service';
 import {
@@ -19,6 +19,8 @@ import {
 import { DataGridComponent } from './data-grid.component';
 import { CsvFieldSpec, CsvImportPanelComponent } from './csv-import-panel.component';
 import { TradeModalsComponent } from './trade-modals.component';
+import { EditRecordTarget, RecordEditModalComponent } from './record-edit-modal.component';
+import { AnalyticsDashboardComponent } from './analytics-dashboard.component';
 
 type MainTab = 'stocks' | 'holdings' | 'pnl' | 'trades' | 'dividends' | 'bank' | 'demat';
 type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
@@ -26,7 +28,7 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
 @Component({
   selector: 'app-dashboard',
   standalone: true,
-  imports: [FormsModule, DataGridComponent, CsvImportPanelComponent, TradeModalsComponent],
+  imports: [FormsModule, DataGridComponent, CsvImportPanelComponent, TradeModalsComponent, RecordEditModalComponent, AnalyticsDashboardComponent],
   template: `
     <div class="app-shell">
       <header class="topbar">
@@ -46,6 +48,20 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
         </div>
 
         <div class="topbar-actions">
+          <div class="view-switch">
+            <button
+              type="button"
+              [class.active]="dashboardMode() === 'operations'"
+              (click)="setDashboardMode('operations')">
+              Ledger &amp; Grids
+            </button>
+            <button
+              type="button"
+              [class.active]="dashboardMode() === 'analytics'"
+              (click)="setDashboardMode('analytics')">
+              Visual Analytics
+            </button>
+          </div>
           <button type="button" class="btn-buy" (click)="openBuyModal()">+ Buy Stock</button>
           <button
             type="button"
@@ -77,6 +93,25 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
         <div class="banner-ok">{{ actionNotice() }}</div>
       }
 
+      @if (dashboardMode() === 'analytics') {
+        <main class="content">
+          <app-analytics-dashboard
+            [selectedFY]="selectedFY()"
+            [stocks]="stocks()"
+            [industries]="industries()"
+            [summary]="summary()"
+            [dematAccounts]="dematAccounts()"
+            [purchases]="purchases()"
+            [sales]="sales()"
+            [allocations]="allocations()"
+            [dividends]="dividends()"
+            [bankTxns]="bankTxns()"
+            (fyChange)="onFyChange($event)"
+            (buyStock)="openBuyModal($event)"
+            (sellStock)="openSellModal($event)">
+          </app-analytics-dashboard>
+        </main>
+      } @else {
       <nav class="nav-tabs">
         <button type="button" [class.active]="activeTab() === 'stocks'" (click)="activeTab.set('stocks')">
           All Stocks ({{ stocks().length }})
@@ -436,6 +471,7 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
           </app-data-grid>
         }
       </main>
+      }
 
       <app-trade-modals
         [mode]="tradeModalMode()"
@@ -447,6 +483,14 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
         (close)="tradeModalMode.set(null)"
         (saved)="reloadAllUserData('Trade saved and FIFO ledger updated.')">
       </app-trade-modals>
+
+      <app-record-edit-modal
+        [target]="editTarget()"
+        [stocks]="stocks()"
+        [dematAccounts]="dematAccounts()"
+        (close)="editTarget.set(null)"
+        (saved)="reloadAllUserData($event)">
+      </app-record-edit-modal>
     </div>
   `,
   styles: [`
@@ -477,6 +521,26 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
     .brand-area h1 { margin: 0; font-size: 1.2rem; }
     .sync-meta { font-size: 0.74rem; color: #94a3b8; display: flex; gap: 0.4rem; flex-wrap: wrap; }
     .topbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+    .view-switch {
+      display: inline-flex;
+      background: #1e293b;
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+    }
+    .view-switch button {
+      border: none;
+      background: transparent;
+      color: #94a3b8;
+      padding: 0.36rem 0.72rem;
+      border-radius: 6px;
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+    .view-switch button.active {
+      background: #0284c7;
+      color: #ffffff;
+    }
     .btn-buy {
       background: #10b981;
       color: #052e16;
@@ -682,7 +746,9 @@ export class DashboardComponent implements OnInit, OnDestroy {
   auth = inject(AuthService);
   private portfolio = inject(PortfolioService);
   private router = inject(Router);
+  private route = inject(ActivatedRoute);
 
+  dashboardMode = signal<'operations' | 'analytics'>('operations');
   activeTab = signal<MainTab>('stocks');
   stockPreset = signal<StockPreset>('overview');
   holdingView = signal<'stock' | 'demat'>('stock');
@@ -711,6 +777,7 @@ export class DashboardComponent implements OnInit, OnDestroy {
   tradeModalMode = signal<'buy' | 'sell' | null>(null);
   modalPrefillIsin = signal<string | null>(null);
   modalPrefillDematId = signal<string | null>(null);
+  editTarget = signal<EditRecordTarget>(null);
 
   savingDemat = signal(false);
   dematForm: {
@@ -944,15 +1011,26 @@ export class DashboardComponent implements OnInit, OnDestroy {
     { id: 'buy', label: '+ Buy', tone: 'primary' },
     { id: 'sell', label: 'Sell FIFO', tone: 'danger' }
   ];
-  purchaseRowActions: GridAction[] = [{ id: 'delete', label: 'Delete', tone: 'danger' }];
-  saleRowActions: GridAction[] = [{ id: 'reverse', label: 'Reverse FIFO', tone: 'danger' }];
-  deleteOnlyAction: GridAction[] = [{ id: 'delete', label: 'Delete', tone: 'danger' }];
+  purchaseRowActions: GridAction[] = [
+    { id: 'edit', label: 'Edit', tone: 'primary' },
+    { id: 'delete', label: 'Delete', tone: 'danger' }
+  ];
+  saleRowActions: GridAction[] = [
+    { id: 'edit', label: 'Edit', tone: 'primary' },
+    { id: 'reverse', label: 'Reverse FIFO', tone: 'danger' }
+  ];
+  deleteOnlyAction: GridAction[] = [
+    { id: 'edit', label: 'Edit', tone: 'primary' },
+    { id: 'delete', label: 'Delete', tone: 'danger' }
+  ];
   bankRowActions: GridAction[] = [
+    { id: 'edit', label: 'Edit', tone: 'primary' },
     { id: 'tag_deposit', label: 'Broker In', tone: 'neutral' },
     { id: 'tag_withdrawal', label: 'Broker Out', tone: 'neutral' },
     { id: 'delete', label: 'Delete', tone: 'danger' }
   ];
   dematRowActions: GridAction[] = [
+    { id: 'edit', label: 'Edit', tone: 'primary' },
     { id: 'toggle', label: 'Toggle Active', tone: 'neutral' },
     { id: 'delete', label: 'Delete', tone: 'danger' }
   ];
@@ -1005,6 +1083,9 @@ export class DashboardComponent implements OnInit, OnDestroy {
   ) => this.portfolio.importBankTransactions(rows, meta);
 
   async ngOnInit(): Promise<void> {
+    if (this.route.snapshot.data?.['view'] === 'analytics') {
+      this.dashboardMode.set('analytics');
+    }
     await this.loadEverything();
 
     // Auto-refresh Google Sheet data every 20 minutes while tab is active
@@ -1139,7 +1220,19 @@ export class DashboardComponent implements OnInit, OnDestroy {
     }
   }
 
+  setDashboardMode(mode: 'operations' | 'analytics'): void {
+    this.dashboardMode.set(mode);
+    const targetPath = mode === 'analytics' ? '/analytics' : '/dashboard';
+    if (this.router.url !== targetPath) {
+      this.router.navigateByUrl(targetPath, { replaceUrl: true });
+    }
+  }
+
   async onPurchaseRowAction(ev: { action: string; row: PurchaseLot }): Promise<void> {
+    if (ev.action === 'edit') {
+      this.editTarget.set({ type: 'purchase', record: ev.row });
+      return;
+    }
     if (ev.action !== 'delete') return;
     if (!confirm(`Delete purchase lot for ${ev.row.symbol} (${ev.row.quantity} qty on ${ev.row.tradeDate})?`)) return;
     try {
@@ -1151,6 +1244,10 @@ export class DashboardComponent implements OnInit, OnDestroy {
   }
 
   async onSaleRowAction(ev: { action: string; row: SaleItem }): Promise<void> {
+    if (ev.action === 'edit') {
+      this.editTarget.set({ type: 'sale', record: ev.row });
+      return;
+    }
     if (ev.action !== 'reverse') return;
     if (!confirm(`Reverse FIFO sale of ${ev.row.quantity} ${ev.row.symbol} and restore open purchase lots?`)) return;
     try {
@@ -1162,6 +1259,10 @@ export class DashboardComponent implements OnInit, OnDestroy {
   }
 
   async onDividendRowAction(ev: { action: string; row: DividendItem }): Promise<void> {
+    if (ev.action === 'edit') {
+      this.editTarget.set({ type: 'dividend', record: ev.row });
+      return;
+    }
     if (ev.action !== 'delete') return;
     if (!confirm(`Delete dividend record for ${ev.row.companyName} (${ev.row.creditDate})?`)) return;
     await this.portfolio.deleteDividend(ev.row.id);
@@ -1169,6 +1270,10 @@ export class DashboardComponent implements OnInit, OnDestroy {
   }
 
   async onBankRowAction(ev: { action: string; row: BankTransactionItem }): Promise<void> {
+    if (ev.action === 'edit') {
+      this.editTarget.set({ type: 'bank', record: ev.row });
+      return;
+    }
     if (ev.action === 'delete') {
       if (!confirm('Delete this bank transaction?')) return;
       await this.portfolio.deleteBankTransaction(ev.row.id);
@@ -1212,6 +1317,10 @@ export class DashboardComponent implements OnInit, OnDestroy {
   }
 
   async onDematRowAction(ev: { action: string; row: DematAccount }): Promise<void> {
+    if (ev.action === 'edit') {
+      this.editTarget.set({ type: 'demat', record: ev.row });
+      return;
+    }
     try {
       if (ev.action === 'toggle') {
         await this.portfolio.toggleDematActive(ev.row.id, !ev.row.isActive);
