@@ -21,6 +21,7 @@ import { CsvFieldSpec, CsvImportPanelComponent } from './csv-import-panel.compon
 import { TradeModalsComponent } from './trade-modals.component';
 import { EditRecordTarget, RecordEditModalComponent } from './record-edit-modal.component';
 import { AnalyticsDashboardComponent } from './analytics-dashboard.component';
+import { BaselineHoldingsImportComponent } from './baseline-holdings-import.component';
 
 type MainTab = 'stocks' | 'holdings' | 'pnl' | 'trades' | 'dividends' | 'bank' | 'demat';
 type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
@@ -28,7 +29,7 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
 @Component({
   selector: 'app-dashboard',
   standalone: true,
-  imports: [FormsModule, DataGridComponent, CsvImportPanelComponent, TradeModalsComponent, RecordEditModalComponent, AnalyticsDashboardComponent],
+  imports: [FormsModule, DataGridComponent, CsvImportPanelComponent, TradeModalsComponent, RecordEditModalComponent, AnalyticsDashboardComponent, BaselineHoldingsImportComponent],
   template: `
     <div class="app-shell">
       <header class="topbar">
@@ -63,6 +64,7 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
             </button>
           </div>
           <button type="button" class="btn-buy" (click)="openBuyModal()">+ Buy Stock</button>
+          <button type="button" class="btn-baseline" (click)="baselineImportOpen.set(true)">↑ Upload Baseline</button>
           <button
             type="button"
             class="btn-sell"
@@ -236,6 +238,9 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
                 Split by Stock + Demat Account
               </button>
             </div>
+            <button type="button" class="btn-baseline-inline" (click)="baselineImportOpen.set(true)">
+              ↑ Upload Baseline Holdings (CSV)
+            </button>
           </div>
 
           <app-data-grid
@@ -334,6 +339,9 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
                 FIFO Lot Allocations &amp; Tax ({{ allocations().length }})
               </button>
             </div>
+            <button type="button" class="btn-baseline-inline" (click)="baselineImportOpen.set(true)">
+              ↑ Upload Baseline Holdings (CSV)
+            </button>
           </div>
 
           @if (tradeSubTab() === 'purchases') {
@@ -491,6 +499,14 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
         (close)="editTarget.set(null)"
         (saved)="reloadAllUserData($event)">
       </app-record-edit-modal>
+
+      <app-baseline-holdings-import
+        [open]="baselineImportOpen()"
+        [stocks]="stocks()"
+        [dematAccounts]="dematAccounts()"
+        (close)="baselineImportOpen.set(false)"
+        (imported)="reloadAllUserData($event)">
+      </app-baseline-holdings-import>
     </div>
   `,
   styles: [`
@@ -540,6 +556,24 @@ type StockPreset = 'overview' | 'sma' | 'fundamentals' | 'all';
     .view-switch button.active {
       background: #0284c7;
       color: #ffffff;
+    }
+    .btn-baseline {
+      background: #0284c7;
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 0.48rem 0.85rem;
+      font-size: 0.82rem;
+      font-weight: 700;
+    }
+    .btn-baseline-inline {
+      background: #0284c7;
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 0.44rem 0.88rem;
+      font-size: 0.82rem;
+      font-weight: 700;
     }
     .btn-buy {
       background: #10b981;
@@ -778,6 +812,7 @@ export class DashboardComponent implements OnInit, OnDestroy {
   modalPrefillIsin = signal<string | null>(null);
   modalPrefillDematId = signal<string | null>(null);
   editTarget = signal<EditRecordTarget>(null);
+  baselineImportOpen = signal(false);
 
   savingDemat = signal(false);
   dematForm: {

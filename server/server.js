@@ -493,6 +493,204 @@ app.post('/api/purchases', requireAuth, async (req, res) => {
   }
 });
 
+function normalizeSymbolKey(raw) {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^(NSE|BSE|BOM):/, '')
+    .replace(/\.(NS|BO)$/, '')
+    .replace(/-EQ$/, '')
+    .trim();
+}
+
+app.post('/api/purchases/import-baseline', requireAuth, async (req, res) => {
+  const defaultDematId = String(req.body?.dematAccountId || '').trim();
+  const defaultDateRaw = String(req.body?.defaultDate || '').trim();
+  const fallbackDate = defaultDateRaw ? parseFlexibleDate(defaultDateRaw) : null;
+  const skipDuplicates = req.body?.skipDuplicates !== false;
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+
+  if (!defaultDematId) {
+    return res.status(400).json({ error: 'Select a Demat account for the baseline holdings import.' });
+  }
+  if (!rows.length) {
+    return res.status(400).json({ error: 'No baseline holding rows provided.' });
+  }
+
+  try {
+    const [dematRes, stocksRes, existingRes] = await Promise.all([
+      pool.query(
+        'SELECT id, nickname, broker_name FROM demat_accounts WHERE user_id = $1',
+        [req.user.sub]
+      ),
+      pool.query(
+        'SELECT isin, company_name, nse_symbol, bse_symbol, symbol_to_query FROM stocks_snapshot'
+      ),
+      skipDuplicates
+        ? pool.query(
+            'SELECT demat_account_id, isin, trade_date, quantity, rate FROM purchases WHERE user_id = $1',
+            [req.user.sub]
+          )
+        : Promise.resolve({ rows: [] })
+    ]);
+
+    const userDemats = dematRes.rows;
+    if (!userDemats.some((d) => d.id === defaultDematId)) {
+      return res.status(403).json({ error: 'Selected Demat account does not belong to you.' });
+    }
+
+    const dematByAlias = new Map();
+    for (const d of userDemats) {
+      if (d.nickname) dematByAlias.set(String(d.nickname).trim().toLowerCase(), d.id);
+      if (d.broker_name && !dematByAlias.has(String(d.broker_name).trim().toLowerCase())) {
+        dematByAlias.set(String(d.broker_name).trim().toLowerCase(), d.id);
+      }
+    }
+
+    const byIsin = new Map();
+    const bySymbol = new Map();
+    for (const st of stocksRes.rows) {
+      const isinKey = String(st.isin || '').trim().toUpperCase();
+      if (isinKey) byIsin.set(isinKey, st);
+
+      const nseKey = normalizeSymbolKey(st.nse_symbol);
+      const bseKey = normalizeSymbolKey(st.bse_symbol);
+      const qKey = normalizeSymbolKey(st.symbol_to_query);
+      if (nseKey && !bySymbol.has(nseKey)) bySymbol.set(nseKey, st);
+      if (bseKey && !bySymbol.has(bseKey)) bySymbol.set(bseKey, st);
+      if (qKey && !bySymbol.has(qKey)) bySymbol.set(qKey, st);
+    }
+
+    const makeDupKey = (dematId, isin, tradeDate, qty, rate) =>
+      `${dematId}|${isin}|${tradeDate}|${Number(qty).toFixed(4)}|${Number(rate).toFixed(4)}`;
+
+    const existingKeys = new Set();
+    for (const ex of existingRes.rows) {
+      existingKeys.add(
+        makeDupKey(ex.demat_account_id, String(ex.isin).toUpperCase(), isoDateOnly(ex.trade_date), ex.quantity, ex.rate)
+      );
+    }
+
+    let inserted = 0;
+    let skippedDuplicates = 0;
+    let invalid = 0;
+    let matchedSheet = 0;
+    let unmatchedSheet = 0;
+    const errors = [];
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      for (let i = 0; i < rows.length; i++) {
+        const item = rows[i] || {};
+        const rowNum = i + 2;
+
+        const rawIsin = String(item.isin || '').trim().toUpperCase();
+        const rawSymbol = String(item.symbol || '').trim().toUpperCase();
+        const normSym = normalizeSymbolKey(rawSymbol);
+
+        if (!rawIsin && !normSym) {
+          invalid++;
+          if (errors.length < 10) errors.push(`Row ${rowNum}: Missing both ISIN and Symbol.`);
+          continue;
+        }
+
+        const tradeDate = parseFlexibleDate(item.date || item.tradeDate) || fallbackDate;
+        const quantity = parseIndianNumber(item.quantity);
+        const rate = parseIndianNumber(item.rate);
+        const charges = Math.max(0, parseIndianNumber(item.charges) ?? 0);
+
+        if (!tradeDate) {
+          invalid++;
+          if (errors.length < 10) errors.push(`Row ${rowNum} (${rawSymbol || rawIsin}): Invalid or missing Date.`);
+          continue;
+        }
+        if (quantity === null || quantity <= 0) {
+          invalid++;
+          if (errors.length < 10) errors.push(`Row ${rowNum} (${rawSymbol || rawIsin}): Quantity must be > 0.`);
+          continue;
+        }
+        if (rate === null || rate <= 0) {
+          invalid++;
+          if (errors.length < 10) errors.push(`Row ${rowNum} (${rawSymbol || rawIsin}): Rate must be > 0.`);
+          continue;
+        }
+
+        // Resolve against Google Sheet snapshot via ISIN first, then Symbol
+        let matched = null;
+        if (rawIsin) {
+          matched = byIsin.get(rawIsin) || bySymbol.get(normalizeSymbolKey(rawIsin)) || null;
+        }
+        if (!matched && normSym) {
+          matched = bySymbol.get(normSym) || byIsin.get(rawSymbol) || null;
+        }
+
+        if (matched) matchedSheet++;
+        else unmatchedSheet++;
+
+        const resolvedIsin = matched?.isin || rawIsin || normSym;
+        const resolvedSymbol = matched?.nse_symbol || matched?.bse_symbol || normSym || rawIsin;
+        const resolvedCompany = matched?.company_name || String(item.companyName || '').trim() || resolvedSymbol;
+
+        const rowDematRaw = String(item.demat || '').trim().toLowerCase();
+        const targetDematId = (rowDematRaw && dematByAlias.get(rowDematRaw)) || defaultDematId;
+
+        const dupKey = makeDupKey(targetDematId, resolvedIsin, tradeDate, quantity, rate);
+        if (skipDuplicates && existingKeys.has(dupKey)) {
+          skippedDuplicates++;
+          continue;
+        }
+
+        const notes = String(item.notes || '').trim() || 'Baseline holding import';
+        await client.query(
+          `INSERT INTO purchases (
+            id, user_id, demat_account_id, isin, symbol, company_name,
+            trade_date, quantity, remaining_qty, rate, charges, trade_type, order_ref, notes
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+          [
+            crypto.randomUUID(),
+            req.user.sub,
+            targetDematId,
+            resolvedIsin,
+            resolvedSymbol,
+            resolvedCompany,
+            tradeDate,
+            quantity,
+            quantity,
+            rate,
+            charges,
+            'BASELINE',
+            'BASELINE-CSV',
+            notes
+          ]
+        );
+        existingKeys.add(dupKey);
+        inserted++;
+      }
+
+      await client.query('COMMIT');
+    } catch (dbErr) {
+      await client.query('ROLLBACK');
+      throw dbErr;
+    } finally {
+      client.release();
+    }
+
+    res.json({
+      inserted,
+      skippedDuplicates,
+      invalid,
+      matchedSheet,
+      unmatchedSheet,
+      errors
+    });
+  } catch (err) {
+    console.error('POST baseline holdings import error:', err);
+    res.status(500).json({ error: 'Baseline holdings CSV import failed.' });
+  }
+});
+
 app.put('/api/purchases/:id', requireAuth, async (req, res) => {
   const dematAccountId = String(req.body?.dematAccountId || '').trim();
   const isin = String(req.body?.isin || '').trim().toUpperCase();

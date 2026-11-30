@@ -96,6 +96,7 @@ export type EditRecordTarget =
                   <span>Trade Type</span>
                   <select [(ngModel)]="pForm.tradeType" name="epType">
                     <option value="DELIVERY">DELIVERY</option>
+                    <option value="BASELINE">BASELINE</option>
                     <option value="BONUS">BONUS</option>
                     <option value="SPLIT">SPLIT</option>
                     <option value="INTRADAY">INTRADAY</option>

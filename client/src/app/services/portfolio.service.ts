@@ -129,6 +129,31 @@ export class PortfolioService {
     );
   }
 
+  importBaselineHoldings(payload: {
+    dematAccountId: string;
+    defaultDate?: string;
+    skipDuplicates?: boolean;
+    rows: Record<string, unknown>[];
+  }): Promise<{
+    inserted: number;
+    skippedDuplicates: number;
+    invalid: number;
+    matchedSheet: number;
+    unmatchedSheet: number;
+    errors: string[];
+  }> {
+    return firstValueFrom(
+      this.http.post<{
+        inserted: number;
+        skippedDuplicates: number;
+        invalid: number;
+        matchedSheet: number;
+        unmatchedSheet: number;
+        errors: string[];
+      }>(`${this.apiUrl}/api/purchases/import-baseline`, payload)
+    );
+  }
+
   deletePurchase(id: string): Promise<{ deleted: string }> {
     return firstValueFrom(
       this.http.delete<{ deleted: string }>(`${this.apiUrl}/api/purchases/${id}`)
