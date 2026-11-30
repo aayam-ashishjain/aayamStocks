@@ -1052,7 +1052,7 @@ export class DashboardComponent implements OnInit, OnDestroy {
     this.syncedAt.set(res.syncedAt);
     this.lastPollAt = Date.now();
     this.nextRefreshMins.set(20);
-    if (res.status === 'unconfigured' || res.status === 'error') {
+    if (res.status === 'unconfigured' || res.status === 'error' || res.status === 'warning') {
       this.bannerMessage.set(res.message || 'Google Sheet sync warning.');
     } else {
       this.bannerMessage.set(null);

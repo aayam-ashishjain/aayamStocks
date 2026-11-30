@@ -29,6 +29,16 @@ function extractSheetId(urlOrId) {
   return null;
 }
 
+function normalizeIndustryId(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) return String(num);
+  }
+  return trimmed;
+}
+
 function buildSheetCsvUrl(sheetId, { gid, tabName }) {
   if (gid !== undefined && gid !== null && String(gid).trim() !== '') {
     return `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${encodeURIComponent(String(gid).trim())}`;
@@ -66,27 +76,119 @@ function parseIndustriesCsv(csvText) {
   const nonEmpty = matrix.filter((r) => r.some((c) => String(c || '').trim().length > 0));
   if (nonEmpty.length < 2) return [];
 
-  const headers = nonEmpty[0].map(normalizeHeader);
-  const idIdx = headers.findIndex((h) => ['industryid', 'id', 'sectorid'].includes(h));
-  const nameIdx = headers.findIndex((h) => ['industryname', 'industry', 'sectorname', 'sector', 'name'].includes(h));
-  const weightIdx = headers.findIndex((h) => ['investmentweightage', 'weightage', 'weight', 'targetweightage', 'allocation'].includes(h));
+  const idAliases = ['industryid', 'indid', 'id', 'sectorid', 'industrycode', 'code'];
+  const nameAliases = ['industryname', 'industry', 'indname', 'sectorname', 'sector', 'name', 'description', 'title'];
+  const weightAliases = [
+    'investmentweightage',
+    'investmentweight',
+    'weightage',
+    'weight',
+    'targetweightage',
+    'targetweight',
+    'allocation',
+    'allocationpct',
+    'weightagepct'
+  ];
 
-  if (idIdx === -1 || nameIdx === -1) return [];
+  // Scan the first few rows in case the sheet has a title/blank banner row above headers
+  let headerRowIdx = -1;
+  let idIdx = -1;
+  let nameIdx = -1;
+  let weightIdx = -1;
+
+  const maxScan = Math.min(5, nonEmpty.length - 1);
+  for (let i = 0; i < maxScan; i++) {
+    const headers = nonEmpty[i].map(normalizeHeader);
+
+    // Reject the Stocks tab if Google gviz/tq silently fell back to tab 0
+    const looksLikeStocksTab =
+      headers.includes('isin') &&
+      (headers.includes('companyname') || headers.includes('nsesymbol') || headers.includes('liverate'));
+    if (looksLikeStocksTab) return [];
+
+    const foundId = headers.findIndex((h) => idAliases.includes(h));
+    let foundName = headers.findIndex((h) => nameAliases.includes(h));
+    const foundWeight = headers.findIndex((h) => weightAliases.includes(h));
+
+    // Safe fallback for compact 2-4 column lookup sheets where the name column has a custom title
+    if (foundId >= 0 && foundName === -1 && headers.length >= 2 && headers.length <= 5) {
+      const nextCol = foundId + 1;
+      if (nextCol < headers.length && nextCol !== foundWeight) {
+        foundName = nextCol;
+      }
+    }
+
+    if (foundId >= 0 && foundName >= 0 && foundId !== foundName) {
+      headerRowIdx = i;
+      idIdx = foundId;
+      nameIdx = foundName;
+      weightIdx = foundWeight;
+      break;
+    }
+  }
+
+  if (headerRowIdx === -1) return [];
 
   const out = [];
-  for (let i = 1; i < nonEmpty.length; i++) {
+  const seen = new Set();
+  for (let i = headerRowIdx + 1; i < nonEmpty.length; i++) {
     const row = nonEmpty[i];
-    const rawId = String(row[idIdx] ?? '').trim();
+    const industryId = normalizeIndustryId(row[idIdx]);
     const name = String(row[nameIdx] ?? '').trim();
-    if (!rawId || !name) continue;
+    if (!industryId || !name || seen.has(industryId)) continue;
+    seen.add(industryId);
     const weight = weightIdx >= 0 ? (parseIndianNumber(row[weightIdx]) ?? 0) : 0;
     out.push({
-      industryId: rawId,
+      industryId,
       industryName: name,
       investmentWeightage: weight
     });
   }
   return out;
+}
+
+async function fetchIndustriesFromSheet(sheetId) {
+  const configuredGid = String(process.env.INDUSTRIES_SHEET_GID || '').trim();
+  if (configuredGid) {
+    try {
+      const csv = await fetchCsvText(buildSheetCsvUrl(sheetId, { gid: configuredGid }));
+      const parsed = parseIndustriesCsv(csv);
+      if (parsed.length > 0) {
+        return { industries: parsed, source: `gid=${configuredGid}` };
+      }
+    } catch (err) {
+      console.warn(`Industries GID ${configuredGid} fetch warning:`, err.message);
+    }
+  }
+
+  const configuredTab = String(process.env.INDUSTRIES_SHEET_TAB || '').trim();
+  const candidateTabs = Array.from(
+    new Set(
+      [
+        configuredTab,
+        'Industry',
+        'Industries',
+        'IndustryMaster',
+        'Industry Master',
+        'Sectors',
+        'Sector'
+      ].filter(Boolean)
+    )
+  );
+
+  for (const tabName of candidateTabs) {
+    try {
+      const csv = await fetchCsvText(buildSheetCsvUrl(sheetId, { tabName }));
+      const parsed = parseIndustriesCsv(csv);
+      if (parsed.length > 0) {
+        return { industries: parsed, source: `tab="${tabName}"` };
+      }
+    } catch (err) {
+      console.warn(`Industries tab "${tabName}" fetch warning:`, err.message);
+    }
+  }
+
+  return { industries: [], source: null };
 }
 
 function parseStocksCsv(csvText) {
@@ -103,7 +205,7 @@ function parseStocksCsv(csvText) {
     nseSymbol: col('nsesymbol', 'nse', 'symbol'),
     bseSymbol: col('bsesymbol', 'bse'),
     symbolToQuery: col('symboltoquery', 'query', 'ticker'),
-    industryId: col('industryid', 'sectorid'),
+    industryId: col('industryid', 'indid', 'sectorid'),
     url: col('url', 'link'),
     liveRate: col('liverate', 'cmp', 'price', 'ltp'),
     bseRate: col('bserate'),
@@ -156,7 +258,7 @@ function parseStocksCsv(csvText) {
       nseSymbol,
       bseSymbol,
       symbolToQuery: getCell(row, idx.symbolToQuery),
-      industryId: getCell(row, idx.industryId),
+      industryId: normalizeIndustryId(getCell(row, idx.industryId)),
       url: getCell(row, idx.url),
       liveRate,
       bseRate,
@@ -241,7 +343,7 @@ function enrichStockRow(row, industryMap) {
     }
   }
 
-  const industryId = String(row.industry_id ?? row.industryId ?? '').trim();
+  const industryId = normalizeIndustryId(row.industry_id ?? row.industryId);
   const ind = industryMap.get(industryId) || null;
 
   return {
@@ -296,7 +398,7 @@ async function loadSnapshotFromDb() {
   ]);
 
   const industries = indRes.rows.map((r) => ({
-    industryId: String(r.industry_id),
+    industryId: normalizeIndustryId(r.industry_id),
     industryName: r.industry_name,
     investmentWeightage: Number(r.investment_weightage || 0)
   }));
@@ -344,38 +446,42 @@ async function syncFromGoogleSheet(force = false) {
       gid: process.env.STOCKS_SHEET_GID,
       tabName: process.env.STOCKS_SHEET_TAB || 'Stocks'
     });
-    const industriesUrl = buildSheetCsvUrl(sheetId, {
-      gid: process.env.INDUSTRIES_SHEET_GID,
-      tabName: process.env.INDUSTRIES_SHEET_TAB || 'Industries'
-    });
 
     try {
-      const [stocksCsv, industriesCsv] = await Promise.all([
+      const [stocksCsv, industryResult] = await Promise.all([
         fetchCsvText(stocksUrl),
-        fetchCsvText(industriesUrl).catch((err) => {
-          console.warn('Industries tab fetch warning:', err.message);
-          return '';
-        })
+        fetchIndustriesFromSheet(sheetId)
       ]);
 
       const parsedStocks = parseStocksCsv(stocksCsv);
-      const parsedIndustries = industriesCsv ? parseIndustriesCsv(industriesCsv) : [];
+      const parsedIndustries = industryResult.industries;
 
       if (!parsedStocks.length) {
         throw new Error('Stocks tab returned 0 valid rows.');
+      }
+
+      const syncStatus = parsedIndustries.length > 0 ? 'ok' : 'warning';
+      const syncMessage = parsedIndustries.length > 0
+        ? null
+        : 'Stocks synced, but 0 rows matched the Industry tab. Set INDUSTRIES_SHEET_GID (from #gid= in the browser URL) or exact INDUSTRIES_SHEET_TAB on Render and click Refresh Rates.';
+
+      if (parsedIndustries.length > 0) {
+        console.log(`Synced ${parsedStocks.length} stocks and ${parsedIndustries.length} industries (${industryResult.source}).`);
+      } else {
+        console.warn(syncMessage);
       }
 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
 
-        // Load previous rates for last-good-price protection
         const prevRes = await client.query(
           'SELECT isin, live_rate, bse_rate, last_closing, effective_rate FROM stocks_snapshot'
         );
         const prevMap = new Map(prevRes.rows.map((r) => [r.isin, r]));
 
         if (parsedIndustries.length > 0) {
+          await client.query('DELETE FROM industries_snapshot');
           for (const ind of parsedIndustries) {
             await client.query(
               `INSERT INTO industries_snapshot (industry_id, industry_name, investment_weightage, synced_at)
@@ -476,14 +582,14 @@ async function syncFromGoogleSheet(force = false) {
 
         await client.query(
           `INSERT INTO sync_metadata (key, synced_at, stock_count, industry_count, status, message)
-           VALUES ('google_sheet', NOW(), $1, $2, 'ok', NULL)
+           VALUES ('google_sheet', NOW(), $1, $2, $3, $4)
            ON CONFLICT (key) DO UPDATE SET
              synced_at = NOW(),
              stock_count = EXCLUDED.stock_count,
              industry_count = EXCLUDED.industry_count,
-             status = 'ok',
-             message = NULL`,
-          [parsedStocks.length, parsedIndustries.length]
+             status = EXCLUDED.status,
+             message = EXCLUDED.message`,
+          [parsedStocks.length, parsedIndustries.length, syncStatus, syncMessage]
         );
 
         await client.query('COMMIT');
